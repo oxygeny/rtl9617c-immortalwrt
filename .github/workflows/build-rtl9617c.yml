@@ -1,0 +1,260 @@
+name: Build RTL9617C ImmortalWrt Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Target device profile"
+        required: true
+        default: tianyi_tyfza1_2p5g
+        type: choice
+        options:
+          - tianyi_tyfza1_2p5g
+          - tianyi_tyfza1_2p5g_asic
+          - tianyi_tyfza1_4ge
+          - tianyi_tyfza1_4ge_asic
+          - tianyi_tyfca1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+          - youhua_pt1570_h10_cu_2p5g
+          - youhua_pt1570_h10_ct_2p5g
+          - youhua_pt1570_r10_4ge
+      apply_luci_patches:
+        description: "Run feeds/rtl9617c/apply-luci-patches.sh (optional; currently a deprecated no-op, SoC temp is provided by luci-app-rtl9617c-status-temp)"
+        required: false
+        default: false
+        type: boolean
+      extra_packages:
+        description: "Extra packages to embed (space separated, e.g. 'luci-theme-argon luci-app-ttyd')"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish firmware files to a GitHub Release after a successful build"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.device || 'tianyi_tyfza1_2p5g' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.device || 'tianyi_tyfza1_2p5g' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      DEVICE: ${{ inputs.device || 'tianyi_tyfza1_2p5g' }}
+      EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /opt/microsoft /opt/google/chrome /opt/az
+          sudo apt-get clean
+          df -h /
+
+      - name: Set up swap
+        run: |
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 || true
+            sudo chmod 600 /swapfile || true
+            sudo mkswap /swapfile || true
+            sudo swapon /swapfile || true
+          fi
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang-18 lld-18 llvm-18 cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Set up Rust (aarch64-unknown-linux-musl target)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1 || ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-unknown-linux-musl
+          cargo --version
+          rustc --version
+          rustup target list --installed
+
+      - name: Verify LLVM/clang tools for Taroko MIPS firmware
+        run: |
+          # rtl9617c-wfo / rtl9617c-pe-offload compile bare-metal MIPS firmware with
+          # clang/lld. Pin LLVM 18: LLVM 20 generates oversized code that overflows
+          # the 32 KiB PE IMEM window ("PE code exceeds instruction memory").
+          for tool in clang ld.lld llvm-objcopy llvm-objdump; do
+            bin="$(command -v "${tool}-18" || true)"
+            if [ -z "$bin" ]; then
+              echo "ERROR: ${tool}-18 not found (clang-18/lld-18/llvm-18 required)" >&2
+              exit 1
+            fi
+            sudo ln -sf "$bin" "/usr/local/bin/${tool}"
+          done
+          hash -r
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
+          llvm-objcopy --version | head -n 1
+          llvm-objdump --version | head -n 1
+
+      - name: Cache OpenWrt downloads and feeds
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: openwrt-rtl9617c-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            openwrt-rtl9617c-${{ runner.os }}-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply optional LuCI patches
+        if: ${{ inputs.apply_luci_patches }}
+        run: |
+          SCRIPT="feeds/rtl9617c/apply-luci-patches.sh"
+          if [ -f "$SCRIPT" ]; then
+            echo "Running $SCRIPT ..."
+            sh "$SCRIPT"
+          else
+            echo "::warning::$SCRIPT not found, skipping"
+          fi
+
+      - name: Generate .config
+        run: |
+          set -euo pipefail
+
+          case "$DEVICE" in
+            tianyi_tyfza1_2p5g|tianyi_tyfza1_2p5g_asic|tianyi_tyfza1_4ge|tianyi_tyfza1_4ge_asic|tianyi_tyfca1_2p5g|youhua_pt1500_h10_2p5g|youhua_pt1500_h01_2p5g|youhua_pt1570_h10_cu_2p5g|youhua_pt1570_h10_ct_2p5g|youhua_pt1570_r10_4ge) ;;
+            *)
+              echo "ERROR: unsupported device profile '$DEVICE'" >&2
+              exit 1
+              ;;
+          esac
+
+          cp .github/configs/rtl9617c.config .config
+          sed -i '/^CONFIG_TARGET_rtl9617c_generic_DEVICE_/d' .config
+          echo "CONFIG_TARGET_rtl9617c_generic_DEVICE_${DEVICE}=y" >> .config
+
+          if [ -n "${EXTRA_PACKAGES:-}" ]; then
+            for pkg in $(printf '%s' "$EXTRA_PACKAGES" | tr ',\n\r' '   '); do
+              pkg="${pkg#CONFIG_PACKAGE_}"
+              pkg="${pkg%=y}"
+              pkg="${pkg%=m}"
+              if [ -n "$pkg" ]; then
+                echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+              fi
+            done
+          fi
+
+          make defconfig
+
+          grep -q '^CONFIG_TARGET_rtl9617c=y$' .config || { echo "ERROR: TARGET_rtl9617c not enabled" >&2; exit 1; }
+          grep -q '^CONFIG_TARGET_rtl9617c_generic=y$' .config || { echo "ERROR: TARGET_rtl9617c_generic not enabled" >&2; exit 1; }
+          grep -q "^CONFIG_TARGET_rtl9617c_generic_DEVICE_${DEVICE}=y$" .config || {
+            echo "ERROR: device profile ${DEVICE} was not selected" >&2
+            exit 1
+          }
+
+          echo "=== Selected target / key packages ==="
+          grep -E '^CONFIG_(TARGET_(PROFILE|rtl9617c_generic_DEVICE_)|PACKAGE_luci(-|$)|PACKAGE_luci-app-rtl9617c-|PACKAGE_luci-app-fttr)' .config || true
+
+      - name: Download source packages
+        run: |
+          make -j"$(nproc)" download || {
+            echo "Parallel download failed, retrying with single job..."
+            make -j1 download V=s
+          }
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" V=w 2>&1 | tee build.log
+
+      - name: Show build log tail on failure
+        if: failure()
+        run: tail -n 200 build.log 2>/dev/null || true
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-rtl9617c-${{ env.DEVICE }}-${{ github.run_number }}
+          path: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
+            bin/targets/rtl9617c/generic/*.manifest
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish firmware to GitHub Release
+        if: ${{ success() && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="rtl9617c-${DEVICE}-${GITHUB_RUN_NUMBER}"
+          TITLE="RTL9617C ImmortalWrt ${DEVICE} (build ${GITHUB_RUN_NUMBER})"
+          NOTES=$(cat <<EOF
+          Automated firmware build for \`${DEVICE}\` at commit \`${GITHUB_SHA}\`.
+
+          - Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/.github/workflows/build-rtl9617c.yml
+          EOF
+          )
+          assets=(
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
+            bin/targets/rtl9617c/generic/*.manifest
+          )
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "ERROR: no firmware files found under bin/targets/rtl9617c/generic" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ env.DEVICE }}-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7

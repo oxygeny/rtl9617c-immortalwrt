@@ -197,6 +197,8 @@ env:
   REUSE_TOOLCHAIN: ${{ github.event.inputs.reuse_toolchain || 'true' }}
   ENABLE_CCACHE: ${{ github.event.inputs.enable_ccache || 'true' }}
   USE_RUST_PREBUILT: ${{ github.event.inputs.use_rust_prebuilt || 'true' }}
+  # 编译时强制排除的软件包（只改 workflow，不动 configs/*.config 与 required-packages.txt）
+  EXCLUDED_PACKAGES: "frpc luci-app-frpc luci-i18n-frpc-zh-cn zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn luci-app-upnp luci-i18n-upnp-zh-cn luci-theme-argon"
 
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -369,6 +371,24 @@ jobs:
       run: |
         cd openwrt
         bash "$GITHUB_WORKSPACE/.github/scripts/apply-extra-packages.sh"
+
+    - name: 编译时排除指定软件包
+      env:
+        OPTIONAL_PACKAGES_FILE: ${{ runner.temp }}/optional-packages.txt
+      run: |
+        cd openwrt
+        echo "--- 编译时排除软件包（不修改 configs/*.config）---"
+        for pkg in $EXCLUDED_PACKAGES; do
+          sed -i "/^CONFIG_PACKAGE_${pkg}=/d; /^# CONFIG_PACKAGE_${pkg} is not set\$/d" .config
+          echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+          echo "  - $pkg"
+        done
+        # extra_packages 里若也传了这些包，从可选包清单移除，避免后续校验误报
+        if [ -f "$OPTIONAL_PACKAGES_FILE" ]; then
+          for pkg in $EXCLUDED_PACKAGES; do
+            sed -i "/^${pkg}\$/d" "$OPTIONAL_PACKAGES_FILE"
+          done
+        fi
 
     - name: 强制目标平台与机型
       run: |
@@ -624,6 +644,10 @@ jobs:
 
         CLEAN="$(mktemp)"
         sed 's/#.*//' "$LIST" | tr -d ' \t\r' | grep -v '^$' > "$CLEAN" || true
+        # 编译时排除的包不再要求生效（见「编译时排除指定软件包」步骤）
+        for pkg in $EXCLUDED_PACKAGES; do
+          sed -i -e "/^${pkg}\$/d" -e "/^!${pkg}\$/d" "$CLEAN"
+        done
         echo "--- 本分支期望 ---"
         cat "$CLEAN"
 
